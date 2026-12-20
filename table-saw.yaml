@@ -1,0 +1,1037 @@
+# =============================================================================
+# TOOL GATE. Sits at a machine. Its button runs the gate, its branch and the collector.
+# One file per gate. Change name and friendly for each one; everything else is
+# the same. Setup steps are in the guide.
+# =============================================================================
+substitutions:
+  name: table-saw
+  friendly: "Table Saw"
+
+  # --- Per-board calibration knobs ------------------------------------------
+  # Servo pulse range as a % of the 20ms frame (50Hz).
+  #   2.5% = 500us,  7.5% = 1500us (centre),  12.5% = 2500us
+  # ESPHome's defaults are 3%/12% (600-2400us), which clips roughly 9 degrees
+  # off EACH end of a typical 180-degree servo. That clipping is a large part
+  # of "it only opens to 80%". Narrow these if the servo buzzes at the extremes.
+  servo_min_level: "2.5%"
+  servo_max_level: "12.5%"
+
+  # Mechanical safety band. The nudge buttons and the angle numbers are both
+  # clamped to this, so a stray press can never drive the gate into its frame
+  # at full torque. Tighten once the real endpoints are known for this board.
+  # 0-180 is the whole servo. Once the gate is trimmed you can tighten these to
+  # about 5 degrees outside your two numbers.
+  travel_min: "0"
+  travel_max: "180"
+
+  # Run-up before landing on an endpoint, in degrees.
+  # A servo's torque is roughly proportional to its position error, so a 1-degree
+  # command produces almost no push and the gate can sit unseated -- or wedge,
+  # with too little authority left to free itself. Every move therefore backs off
+  # this far toward the opposite end first, then drives the final stretch, so the
+  # gate always arrives with real force and always from the same direction (which
+  # also takes up gear backlash identically every time, making it repeatable).
+  # Auto-shrinks if the two endpoints are closer together than this.
+  approach_runup: "15"
+
+  # How long the servo stays powered after it arrives, before power is cut.
+  # Long enough to seat the rotor; short enough that a servo which hums while
+  # holding (some do, even at mid-travel with nothing to push on)
+  # is only heard briefly. Per board: re-run the five-toggle repeat test after
+  # changing it.
+  servo_hold: "1500ms"
+
+  # LED strip length. Not the real count: a ceiling. These strips ignore data
+  # for LEDs that are not there, so any strip up to this long lights fully,
+  # whether it has 18 LEDs or 19. Raise it only for a strip longer than this.
+  max_leds: "30"
+
+  # --- Sleep ----------------------------------------------------------------
+  # SLEEP = THE LED STRIP GOES DARK. Nothing else. The radio stays on, so the
+  # page always loads. (Radio-off sleep saved ~15 cents a year per
+  # board and caused every sleep problem.)
+  #
+  # How it works. Every page has one shared number,
+  # "Shop Sleeps In" (seconds; -1 = null = a gate is open, nobody sleeps):
+  #   - A gate CLOSES -> it sets every page to "Sleep After" x 60 (on each
+  #     gate's page, default 60 min). Each page counts down by itself and goes
+  #     dark at zero.
+  #   - A gate OPENS  -> it sets every page to null. Nobody counts down.
+  #   - Nothing is sent in between. Two moments, not a stream.
+  # THE VACUUM BOARD IS THE HUB. A gate never talks to another gate. It tells the vacuum board, and
+  # the vacuum board sets every gate's page. The gate list lives only in
+  # collector.yaml: adding a gate never touches the other gates' firmware.
+  # Missed messages (2026-12-20):
+  #   - Each message is a direct call with a receipt (HTTP 200). No receipt ->
+  #     up to 3 more tries, 10 s apart. A newer event cancels older retries.
+  #   - A tool gate tells the vacuum board its OWN state by name (open, or
+  #     closed + countdown). The vacuum board keeps a list of open tool
+  #     gates: any open = null, none = countdown. A late "null" can't stick.
+  #   - Every board asks the vacuum board once a minute (and after a restart
+  #     or wifi drop) and copies its number; a tool gate the vacuum board has
+  #     wrong tells it again. Anything missed is put right within a minute.
+  #   - An open branch gate doesn't hold the shop awake; only tool gates do.
+  #   - "Sleep All Gates" = tell the vacuum board 0; it sets every page to 0.
+  # If the vacuum board is down, gates do not hear about each other (nor can
+  # the collector run).
+
+  # --- Vacuum ---------------------------------------------------------------
+  # Rules, one gate open at a time, a human closes it:
+  #   open  -> gate opens, green -> ${vacuum_delay} -> tell the vacuum board
+  #            "Vacuum ON" (receipt = HTTP 200; no receipt -> 3 more tries,
+  #            10 s apart).
+  #   close -> gate turns BLUE and tells the vacuum board "Vacuum OFF" -> on the
+  #            receipt, wait ${vacuum_delay}, then close, red. No receipt: stay
+  #            blue and open, retrying; a second button press closes regardless.
+  # The same address is the hub for the sleep messages above.
+  # Blank vacuum_ip = no vacuum and no hub: open and close at once, tell nobody.
+  vacuum_ip: "192.168.1.50"
+  vacuum_delay: "5s"
+
+  # --- Branches ---------------------------------------
+  # Tool gate (true) or branch gate (false). The two branch gates, Branch
+  # Left and Branch Right, limit suction to the branch in use. A tool gate
+  # tells the vacuum board who it is when it opens and closes; the vacuum board
+  # opens its branch gate with it (closing the other) and closes it with it.
+  # Which tool is on which branch lives only in collector.yaml. A branch gate is
+  # moved by the vacuum board; it never calls the vacuum or announces sleep
+  # itself, and its own button only moves it.
+  tool_gate: "true"
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly}
+  on_boot:
+    priority: -100
+    then:
+      # Runs after every component has restored its saved state, so the number
+      # on_value guards above stay closed during startup.
+      - lambda: |-
+          float after = id(sleep_after).state; if (isnan(after)) after = 60;
+          id(shop_null) = id(gate_open);
+          id(deadline_ms) = millis() + (uint32_t) (after * 60000.0f);
+      # No start-up move. The
+      # rotor is already where it was saved: the servo is unpowered between
+      # moves, so a restart can't shift it. Set the page and strip as a move
+      # would, then tell the servo library the saved angle and cut the signal
+      # at once. Without that the library assumes the middle (90) and the
+      # first press after a restart would swing through the middle first.
+      # Trade-off: a rotor turned by hand while the board was off isn't put
+      # back until the next press.
+      - script.execute:
+          id: set_countdown
+          v: !lambda |-
+            if (id(gate_open)) return -1;
+            float after = id(sleep_after).state; if (isnan(after)) after = 60;
+            return (int) (after * 60.0f);
+          from_peer: false
+      - script.execute: show_state
+      - lambda: |-
+          float deg = id(gate_open) ? id(open_angle).state : id(closed_angle).state;
+          id(gate_servo).internal_write(deg / 90.0f - 1.0f);
+          id(gate_servo).detach();
+          ESP_LOGI("servo", "start-up: no move, gate %s at %.0f", id(gate_open) ? "OPEN" : "CLOSED", deg);
+      - globals.set:
+          id: booted
+          value: "true"
+
+esp8266:
+  board: d1_mini
+  restore_from_flash: true
+
+logger:
+# No Home Assistant here. Without this line ESPHome reboots the board every
+# 15 minutes waiting for one, and each one interrupts whatever
+# the gate was doing.
+api:
+  reboot_timeout: 0s
+ota:
+  - platform: esphome
+web_server:
+  port: 80
+  ota: false   # no upload box on the page; send updates with ESPHome
+  # Open/Closed Angle first, and the gate's angle in the nudge buttons' State
+  # cells. See gate-page.js.
+  js_include: "gate-page.js"
+# Messages to the vacuum board: vacuum ON/OFF, and the shop's "Shop Sleeps In".
+http_request:
+  id: http
+  # LAN calls to another board answer in under 0.1 s (measured). This is how
+  # long the board is deaf to its own button while the vacuum board does not
+  # answer.
+  timeout: 1500ms
+  esp8266_disable_ssl_support: true
+
+# Why did the board restart? The chip records it and this shows it in the UI as
+# "Reset Reason" (Power On = power cut / brownout, Software Watchdog or Exception
+# = the firmware crashed, Software/System restart = a reflash or OTA), next to
+# "Uptime". A servo "blip" with Uptime back near zero means the board rebooted,
+# and the reason says whether it was electrical.
+debug:
+  update_interval: 60s
+
+text_sensor:
+  - platform: debug
+    reset_reason:
+      name: "Reset Reason"
+  - platform: template
+    name: "Sleep Status"
+    icon: mdi:power-sleep
+    update_interval: 10s
+    lambda: |-
+      uint32_t now = millis();
+      unsigned ago_min = (now - id(last_event_ms)) / 60000;
+      int32_t left_s = (int32_t) (id(deadline_ms) - now) / 1000; if (left_s < 0) left_s = 0;
+      char buf[112];
+      if (id(asleep)) {
+        snprintf(buf, sizeof(buf), "Asleep for %u min (%s)", ago_min, id(last_event).c_str());
+      } else if (id(hold_centre).state) {
+        snprintf(buf, sizeof(buf), "Awake, will not sleep while the servo is locked");
+      } else if (id(gate_open)) {
+        snprintf(buf, sizeof(buf), "Awake, this gate is open so nobody sleeps");
+      } else if (id(shop_null)) {
+        snprintf(buf, sizeof(buf), "Awake, another gate is open so nobody sleeps");
+      } else {
+        snprintf(buf, sizeof(buf), "Awake, sleeps in %d min (%s %u min ago)", (int) ((left_s + 59) / 60), id(last_event).c_str(), ago_min);
+      }
+      return std::string(buf);
+
+sensor:
+  - platform: uptime
+    name: "Uptime"
+    update_interval: 30s
+  # The board keeps its own record of servo activity, so a "blip" can be checked
+  # on the web page after the fact with nothing else running.
+  - platform: template
+    name: "Servo moves since boot"
+    lambda: return id(servo_moves);
+    accuracy_decimals: 0
+    update_interval: 5s
+  - platform: template
+    name: "Seconds since last servo move"
+    lambda: |-
+      if (id(last_move_ms) == 0) return NAN;
+      return (millis() - id(last_move_ms)) / 1000.0;
+    unit_of_measurement: "s"
+    accuracy_decimals: 0
+    update_interval: 5s
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "${friendly} Fallback"
+    password: !secret fallback_password
+  # Back on the network (after a restart or a wifi drop): copy the shop's number.
+  on_connect:
+    - script.execute: sync_from_hub
+captive_portal:
+
+globals:
+  - id: gate_open
+    type: bool
+    restore_value: yes
+    initial_value: "false"
+  # False until on_boot finishes. Restoring the saved angles at startup fires
+  # each number's on_value; without this guard that would flip the gate state
+  # on every power-up and clobber the restored position.
+  - id: booted
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  # Servo activity record for diagnosing "blips". Reset on boot (a boot is
+  # itself recorded by Uptime + Reset Reason).
+  - id: servo_moves
+    type: int
+    restore_value: no
+    initial_value: "0"
+  - id: last_move_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
+  # Sleep bookkeeping. A board always boots awake.
+  - id: asleep
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  # The shared number, as this board holds it. shop_null = a gate is open.
+  # Otherwise the strip goes dark when millis() reaches deadline_ms.
+  - id: shop_null
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  - id: deadline_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
+  # True from a close request until the vacuum board confirms OFF (blue).
+  - id: closing
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  # True if the last open told the vacuum board (Vacuum switch was ON). A close
+  # then tells it OFF; a close after an open with Vacuum OFF just closes. Kept across
+  # a restart, and true by default, so a close never leaves the collector on.
+  - id: vac_used
+    type: bool
+    restore_value: yes
+    initial_value: "true"
+  # True once the vacuum board confirmed this gate's open (2026-12-20). If
+  # it never did, the collector was not started by it, so the close is
+  # immediate: no blue. True by default and kept across a restart.
+  - id: vac_acked
+    type: bool
+    restore_value: yes
+    initial_value: "true"
+  # Receipt and tries for the sleep message to the vacuum board. Separate from
+  # the vacuum ON/OFF ones below, so the two deliveries can't trip each other.
+  - id: hub_ack
+    type: bool
+    restore_value: no
+    initial_value: "true"
+  - id: hub_tries
+    type: int
+    restore_value: no
+    initial_value: "0"
+  # What this gate announces, copied when the announce starts.
+  # Sending whatever it held 3 s later let a late "a gate is open" from the
+  # vacuum board overwrite a fresh countdown and get sent back, so every gate
+  # stayed awake.
+  - id: ann_null
+    type: bool
+    restore_value: no
+    initial_value: "true"
+  - id: ann_deadline
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
+  # Receipts and tries for vacuum ON (ack_a) and OFF (ack_b).
+  - id: ack_a
+    type: bool
+    restore_value: no
+    initial_value: "true"
+  - id: ack_b
+    type: bool
+    restore_value: no
+    initial_value: "true"
+  - id: tries
+    type: int
+    restore_value: no
+    initial_value: "0"
+  # The vacuum board's answer when we ask; -2 = no answer.
+  - id: hub_answer
+    type: int
+    restore_value: no
+    initial_value: "-2"
+  - id: last_event
+    type: std::string
+    restore_value: no
+    initial_value: '"booted"'
+  - id: last_event_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
+
+number:
+  # THE SHARED NUMBER. Seconds until the shop goes dark; -1 = null = a gate is
+  # open, nobody sleeps; 0 = dark. The vacuum board sets this on our page
+  # (POST /number/Shop%20Sleeps%20In/set?value=N).
+  # Typing a value here works too. It counts down on its own; nothing is sent
+  # while it does.
+  - platform: template
+    name: "Shop Sleeps In"
+    id: sleeps_in
+    icon: mdi:timer-outline
+    mode: box
+    min_value: -1
+    max_value: 86400
+    step: 1
+    unit_of_measurement: "s"
+    update_interval: 10s
+    lambda: |-
+      return (float) (id(shop_null) ? -1 : (int) std::max((int32_t) 0, (int32_t) (id(deadline_ms) - millis()) / 1000));
+    set_action:
+      - script.execute:
+          id: set_countdown
+          v: !lambda return (int) x;
+          from_peer: true
+  # Minutes of no use, shop-wide, before sleeping. Keep it the same on every
+  # gate. Set to 3 on all gates to test sleep without waiting an hour.
+  - platform: template
+    name: "Sleep After"
+    id: sleep_after
+    icon: mdi:timer-sand
+    mode: box
+    min_value: 1
+    max_value: 240
+    step: 1
+    initial_value: 60
+    restore_value: true
+    optimistic: true
+    unit_of_measurement: "min"
+  # mode: box renders these as a typed field with up/down stepper arrows in the
+  # web UI (step is 1), instead of a slider you can't land a single degree on.
+  #
+  # Editing either angle now JUMPS the gate to that end so you can see the
+  # result immediately. Previously an edit only moved the servo if that end
+  # happened to be the active one, so trimming Open Angle while the gate sat
+  # closed did nothing at all and looked broken.
+  - platform: template
+    name: "Open Angle"
+    id: open_angle
+    mode: box
+    min_value: ${travel_min}
+    max_value: ${travel_max}
+    step: 1
+    initial_value: 47
+    restore_value: true
+    optimistic: true
+    unit_of_measurement: "°"
+    on_value:
+      - if:
+          condition:
+            lambda: return id(booted);
+          then:
+            - globals.set:
+                id: gate_open
+                value: "true"
+            - script.execute: move_gate
+  - platform: template
+    name: "Closed Angle"
+    id: closed_angle
+    mode: box
+    min_value: ${travel_min}
+    max_value: ${travel_max}
+    step: 1
+    initial_value: 145
+    restore_value: true
+    optimistic: true
+    unit_of_measurement: "°"
+    on_value:
+      - if:
+          condition:
+            lambda: return id(booted);
+          then:
+            - globals.set:
+                id: gate_open
+                value: "false"
+            - script.execute: move_gate
+
+output:
+  - platform: esp8266_pwm
+    id: servo_pwm
+    pin: GPIO14
+    frequency: 50 Hz
+
+servo:
+  - id: gate_servo
+    output: servo_pwm
+    transition_length: 800ms
+    auto_detach_time: ${servo_hold}
+    min_level: ${servo_min_level}
+    idle_level: 7.5%
+    max_level: ${servo_max_level}
+
+light:
+  - platform: neopixelbus
+    id: band
+    name: "Band"
+    type: GRB
+    variant: WS2812X
+    pin: GPIO4
+    num_leds: ${max_leds}
+    method:
+      type: bit_bang
+    restore_mode: ALWAYS_OFF
+
+binary_sensor:
+  - platform: template
+    name: "Awake"
+    icon: mdi:lightbulb-on
+    lambda: return !id(asleep);
+  - platform: gpio
+    name: "Button"
+    pin:
+      number: GPIO13
+      mode:
+        input: true
+        pullup: true
+      inverted: true
+    filters:
+      - delayed_on: 30ms
+    on_press:
+      - if:
+          condition:
+            lambda: return id(closing);
+          then:
+            # Second press while waiting for the vacuum: the human says it's off.
+            - lambda: ESP_LOGI("vac", "second press while waiting, closing anyway");
+            - script.execute: finish_close
+          else:
+            - switch.toggle: gate
+
+switch:
+  # Vacuum. ON = the vacuum is ready (normal). OFF = the
+  # vacuum is disabled, for testing a gate without the collector: opening tells
+  # nobody (no collector, no branch gate move) and the close after it is
+  # immediate. Sleep messages still go out. No effect on branch gates.
+  # Keeps its setting through a restart (ON on a brand-new board). It used to
+  # go back ON after every restart, so a power blip quietly re-enabled the
+  # collector. Saved to flash within about a minute of a
+  # change, so a restart in that first minute can still lose it.
+  - platform: template
+    name: "Vacuum"
+    id: vac_ready
+    icon: mdi:fan
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+
+  # While on, the interval below keeps re-commanding the servo to the middle of
+  # its rotation, so it stays powered and its shaft stays stiff instead of going
+  # limp after auto_detach_time. That gives a reference that cannot drift while
+  # the arm is being refitted. Any gate movement switches it off.
+  - platform: template
+    name: "Lock Servo in Middle Position"
+    id: hold_centre
+    icon: mdi:target
+    optimistic: true
+    turn_on_action:
+      - light.turn_on:
+          id: band
+          brightness: 50%
+          red: 0
+          green: 0.3
+          blue: 1.0
+      - lambda: id(gate_servo).write(0.0f);
+    turn_off_action:
+      - script.execute: show_state
+
+  - platform: template
+    name: "Gate"
+    id: gate
+    icon: mdi:valve
+    # DISABLED: don't act on this switch at start-up. ESPHome's default here is
+    # ALWAYS_OFF, which runs turn_off_action (a close request) on every restart,
+    # so every gate closed itself on boot. The gate now comes
+    # back where it was saved; the collector and branch gate don't follow until
+    # the next press.
+    restore_mode: DISABLED
+    lambda: return id(gate_open);
+    turn_on_action:
+      - globals.set:
+          id: gate_open
+          value: "true"
+      - script.execute: move_gate
+    turn_off_action:
+      - script.execute: request_close
+
+# --- Calibration -------------------------------------------------------------
+# Trim the gate in place, fully assembled. Put the gate in the state you want to
+# correct (Gate on = open, off = closed), then step the angle until it seats.
+# These always edit whichever endpoint is currently active, move the servo
+# straight away, and save to flash. The spline never needs pulling again.
+#
+# Named for what they do to the NUMBER, not to the gate. Which direction opens
+# depends on how the horn happens to be mounted on a given board -- on some
+# gates a lower angle is more open. Find out once per board, then trust it.
+button:
+  # --- Sleep -----------------------------------------------------------------
+  # Restarts the board (the gate does not move). For testing.
+  - platform: restart
+    name: "Restart"
+    icon: mdi:restart
+  - platform: template
+    name: "Sleep All Gates"
+    icon: mdi:power-sleep
+    on_press:
+      # Set our page to 0, then tell the vacuum board, which sets every page.
+      # A gate that is open will answer null, and the shop stays lit: by design.
+      - script.execute: {id: set_countdown, v: 0, from_peer: false}
+      - script.execute: announce
+  # This gate only. The others are not told.
+  - platform: template
+    name: "Sleep This Gate"
+    icon: mdi:sleep
+    on_press:
+      - script.execute: {id: set_countdown, v: 0, from_peer: false}
+
+  - platform: template
+    name: "Angle +1°"
+    icon: mdi:plus
+    on_press:
+      - script.execute: {id: nudge, step: 1}
+  - platform: template
+    name: "Angle -1°"
+    icon: mdi:minus
+    on_press:
+      - script.execute: {id: nudge, step: -1}
+  - platform: template
+    name: "Angle +5°"
+    icon: mdi:chevron-double-up
+    on_press:
+      - script.execute: {id: nudge, step: 5}
+  - platform: template
+    name: "Angle -5°"
+    icon: mdi:chevron-double-down
+    on_press:
+      - script.execute: {id: nudge, step: -5}
+
+# Holds the servo at true mechanical centre (1500us) while the horn is fitted.
+# A one-shot write is not enough: auto_detach_time cuts power 1.5s later and the
+# shaft goes limp, losing the reference you are aligning to. Servo::write()
+# unconditionally sets STATE_ATTACHED and resets start_millis_, so re-issuing the
+# same value on an interval holds it indefinitely.
+#
+# Optional: the guide fits the spline at the closed position instead. To use this
+# hold, fit the horn with the gate at HALF OPEN. That puts closed and open
+# roughly 45 degrees either side of 90, leaving far more software trim than the
+# 7.2-degree worst case of a 25-tooth spline can ever need.
+interval:
+  - interval: 800ms
+    then:
+      - if:
+          condition:
+            switch.is_on: hold_centre
+          then:
+            - lambda: id(gate_servo).write(0.0f);
+  # Countdown reached zero -> dark. Local only; nothing is sent. Never while a
+  # gate is open (ours or anyone's), never while the servo is locked.
+  - interval: 5s
+    then:
+      - if:
+          condition:
+            lambda: |-
+              if (id(asleep) || id(hold_centre).state || id(gate_open) || id(shop_null)) return false;
+              return (int32_t) (id(deadline_ms) - millis()) <= 0;
+          then:
+            - script.execute: {id: go_dark, reason: "idle"}
+
+  # Once a minute, check the shop's number with the vacuum board (sync_from_hub,
+  # 2026-12-20). Not while this gate is moving, closing or telling the vacuum
+  # board something.
+  - interval: 60s
+    then:
+      - if:
+          condition:
+            lambda: |-
+              return id(booted) && !id(closing) && !id(hold_centre).state
+                  && millis() - id(last_move_ms) > 20000
+                  && !id(announce).is_running() && !id(sync_from_hub).is_running()
+                  && wifi::global_wifi_component->is_connected();
+          then:
+            - script.execute: sync_from_hub
+
+script:
+  - id: nudge
+    parameters:
+      step: float
+    mode: queued
+    then:
+      - lambda: |-
+          const float lo = ${travel_min}.0f, hi = ${travel_max}.0f;
+          if (id(gate_open)) {
+            float v = id(open_angle).state + step;
+            if (v < lo) v = lo;
+            if (v > hi) v = hi;
+            id(open_angle).make_call().set_value(v).perform();
+          } else {
+            float v = id(closed_angle).state + step;
+            if (v < lo) v = lo;
+            if (v > hi) v = hi;
+            id(closed_angle).make_call().set_value(v).perform();
+          }
+      # Blue blink confirms the nudge registered, then back to state colour.
+      - light.turn_on:
+          id: band
+          brightness: 50%
+          red: 0
+          green: 0.3
+          blue: 1.0
+      - delay: 250ms
+      - script.execute: show_state
+
+  - id: move_gate
+    mode: restart
+    then:
+      - lambda: |-
+          id(servo_moves) += 1;
+          id(last_move_ms) = millis();
+          ESP_LOGI("servo", "move #%d (gate %s)", id(servo_moves), id(gate_open) ? "OPEN" : "CLOSED");
+      # The two moments: opened -> null, closed -> start the countdown. Set our
+      # own page now; tell the vacuum board once the servo is done (announce waits
+      # 3 s).
+      - script.execute:
+          id: set_countdown
+          v: !lambda |-
+            if (id(gate_open)) return -1;
+            float after = id(sleep_after).state; if (isnan(after)) after = 60;
+            return (int) (after * 60.0f);
+          from_peer: false
+      - if:
+          condition:
+            lambda: return id(booted) && ${tool_gate};
+          then:
+            - script.execute: announce
+            - if:
+                condition:
+                  lambda: return id(gate_open);
+                then:
+                  - lambda: id(vac_used) = id(vac_ready).state;
+                  - if:
+                      condition:
+                        lambda: return id(vac_used);
+                      then:
+                        - script.execute: vacuum_on
+      - if:
+          condition:
+            lambda: return id(booted);
+          then:
+            - script.execute: save_state
+      # Any real gate movement releases the horn-fitting hold.
+      - switch.turn_off: hold_centre
+      - script.execute: show_state
+      # Stage 1: back off toward the opposite end to build a run-up.
+      - lambda: |-
+          float tgt   = id(gate_open) ? id(open_angle).state : id(closed_angle).state;
+          float other = id(gate_open) ? id(closed_angle).state : id(open_angle).state;
+          float span  = tgt - other;
+          if (span < 0) span = -span;
+          float runup = ${approach_runup}.0f;
+          // Never run up past the opposite endpoint on a short-travel gate.
+          if (runup > span * 0.5f) runup = span * 0.5f;
+          float pre = (tgt >= other) ? (tgt - runup) : (tgt + runup);
+          id(gate_servo).write(pre / 90.0f - 1.0f);
+      - delay: 400ms
+      # Stage 2: drive the final stretch. The servo now carries a large position
+      # error into the endpoint, so it seats firmly instead of drifting up to it.
+      - lambda: |-
+          float deg = id(gate_open) ? id(open_angle).state : id(closed_angle).state;
+          id(gate_servo).write(deg / 90.0f - 1.0f);
+
+  # Save open/closed and the angles to flash soon after every move. ESPHome would
+  # otherwise save once a minute, so switching the power off right after a press
+  # brought the gate back showing the wrong state. Waits until the servo is done.
+  - id: save_state
+    mode: restart
+    then:
+      - delay: 5s
+      - lambda: global_preferences->sync();
+
+  - id: show_state
+    then:
+      - if:
+          condition:
+            lambda: return id(closing);
+          then:
+            - light.turn_on:
+                id: band
+                brightness: 40%
+                red: 0
+                green: 0
+                blue: 1
+      - if:
+          condition:
+            lambda: return id(gate_open) && !id(closing);
+          then:
+            - light.turn_on:
+                id: band
+                brightness: 40%
+                red: 0
+                green: 1
+                blue: 0
+      - if:
+          condition:
+            lambda: return !id(gate_open);
+          then:
+            - light.turn_on:
+                id: band
+                brightness: 40%
+                red: 1
+                green: 0
+                blue: 0
+
+
+  # --- Sleep -----------------------------------------------------------------
+  # Dark = LED strip off. The servo is never moved by going dark.
+
+  # Our page's number was set: by our own gate moving, by the vacuum board, by
+  # a sleep button, or typed on the page.
+  - id: set_countdown
+    parameters:
+      v: int
+      from_peer: bool
+    mode: queued
+    then:
+      - if:
+          condition:
+            lambda: return v >= 0 && id(gate_open) && ${tool_gate};   // a branch gate never answers
+          then:
+            # Told to count down, but OUR gate is open. The shop does not sleep:
+            # tell the vacuum board, which tells everyone.
+            - lambda: |-
+                id(shop_null) = true;
+                ESP_LOGI("sleep", "Told to sleep in %d s but this gate is open: answering null", v);
+            - script.execute: announce
+          else:
+            - lambda: |-
+                id(shop_null) = v < 0;
+                if (v >= 0) id(deadline_ms) = millis() + (uint32_t) v * 1000UL;
+                ESP_LOGI("sleep", "Shop Sleeps In = %d (%s)", v, from_peer ? "from the vacuum board or the page" : "this gate");
+            - if:
+                condition:
+                  lambda: return v == 0;
+                then:
+                  - script.execute: {id: go_dark, reason: "sleep button"}
+                else:
+                  - if:
+                      condition:
+                        lambda: return id(asleep);
+                      then:
+                        - lambda: |-
+                            id(asleep) = false;
+                            id(last_event) = from_peer ? "woken: another gate in use" : "woken by button";
+                            id(last_event_ms) = millis();
+                            ESP_LOGI("sleep", "Lighting up: %s", id(last_event).c_str());
+                        - script.execute: show_state
+      - component.update: sleeps_in
+
+  - id: go_dark
+    parameters:
+      reason: string
+    mode: single
+    then:
+      - if:
+          condition:
+            lambda: return !id(asleep);
+          then:
+            - lambda: |-
+                id(asleep) = true;
+                id(last_event) = reason;
+                id(last_event_ms) = millis();
+                ESP_LOGI("sleep", "Going dark: %s", reason.c_str());
+            - light.turn_off: band
+            - component.update: sleeps_in
+
+  # Tell the vacuum board our number, with a receipt; it sets every page. Starts
+  # 3 s after the event so the servo has finished and lost power (a call that is
+  # not answered blocks this board for up to 1.5 s). restart mode: a newer event
+  # replaces an older delivery, so a stale number is never sent after a new one.
+  - id: announce
+    mode: restart
+    then:
+      - lambda: |-
+          id(hub_ack) = strlen("${vacuum_ip}") == 0;
+          id(hub_tries) = 0;
+          // This gate's own state: open, or closed with the shop's countdown
+          // (2026-12-20). The vacuum board works out the shop from that.
+          float after = id(sleep_after).state; if (isnan(after)) after = 60;
+          id(ann_null) = id(gate_open);
+          id(ann_deadline) = id(shop_null) ? millis() + (uint32_t) (after * 60000.0f) : id(deadline_ms);
+      - delay: 3s
+      - while:
+          condition:
+            lambda: return id(hub_tries) < 4 && !id(hub_ack);
+          then:
+            - lambda: id(hub_tries) += 1;
+            - if:
+                condition:
+                  lambda: return wifi::global_wifi_component->is_connected();
+                then:
+                  - http_request.post:
+                      url: !lambda |-
+                        return std::string("http://${vacuum_ip}/text/Gate%20State/set?value=${name}:") + to_string(id(ann_null) ? -1 : (int) std::max((int32_t) 0, (int32_t) (id(ann_deadline) - millis()) / 1000));
+                      on_response:
+                        then:
+                          - lambda: |-
+                              if (response->status_code == 200) id(hub_ack) = true;
+            - if:
+                condition:
+                  lambda: return !id(hub_ack);
+                then:
+                  - lambda: |-
+                      ESP_LOGW("sleep", "No receipt from the vacuum board (try %d of 4)", id(hub_tries));
+                  - if:
+                      condition:
+                        lambda: return id(hub_tries) < 4;
+                      then:
+                        - delay: 10s
+
+  # Ask the vacuum board for the shop's number: after a restart or a wifi drop,
+  # and once a minute (2026-12-20). The vacuum board decides the number from
+  # which tool gates are open; this board copies it, except:
+  #   - tool gate, ours open, the shop is counting down -> tell it we're open
+  #   - tool gate, ours closed, the shop holds "a gate is open" -> tell it we're
+  #     closed
+  # So a lost or late message is put right within a minute. Before this a
+  # missed message left a gate dark or lit until the next gate move (Router
+  # Table and Planer dark while the rest were lit, 2026-12-20).
+  - id: sync_from_hub
+    mode: restart
+    then:
+      # Let a start-up or a move finish and the servo lose power first.
+      - delay: 5s
+      - lambda: id(hub_answer) = -2;
+      - if:
+          condition:
+            lambda: return strlen("${vacuum_ip}") > 0;
+          then:
+            - http_request.get:
+                url: !lambda return std::string("http://${vacuum_ip}/number/Shop%20Sleeps%20In");
+                capture_response: true
+                on_response:
+                  then:
+                    - lambda: |-
+                        size_t k = body.find("\"value\":");
+                        if (response->status_code != 200 || k == std::string::npos) return;
+                        const char *c = body.c_str() + k + 8;
+                        if (*c == '"') c++;   // number pages quote it: "value":"3506"
+                        if (!(*c == '-' || (*c >= '0' && *c <= '9'))) return;
+                        id(hub_answer) = (int) atof(c);
+      - if:
+          condition:
+            lambda: return id(hub_answer) > -2;
+          then:
+            - if:
+                condition:
+                  lambda: |-
+                    if (!${tool_gate} || id(announce).is_running()) return false;
+                    return id(gate_open) ? id(hub_answer) >= 0 : id(hub_answer) < 0;
+                then:
+                  - lambda: ESP_LOGI("sleep", "The vacuum board has this gate wrong (it says %d), telling it", id(hub_answer));
+                  - script.execute: announce
+            - if:
+                condition:
+                  lambda: return !(${tool_gate} && id(gate_open));
+                then:
+                  - lambda: |-
+                      int v = id(hub_answer);
+                      id(shop_null) = v < 0;
+                      if (v >= 0) id(deadline_ms) = millis() + (uint32_t) v * 1000UL;
+                  - if:
+                      condition:
+                        lambda: return id(hub_answer) == 0;
+                      then:
+                        - script.execute: {id: go_dark, reason: "the shop is asleep"}
+                      else:
+                        # A gate is open somewhere and we are dark: light up.
+                        # Only for "a gate is open", so Sleep This Gate holds
+                        # while the shop counts down.
+                        - if:
+                            condition:
+                              lambda: return id(asleep) && id(hub_answer) < 0 && !id(hold_centre).state;
+                            then:
+                              - lambda: |-
+                                  id(asleep) = false;
+                                  id(last_event) = "woken: another gate in use";
+                                  id(last_event_ms) = millis();
+                                  ESP_LOGI("sleep", "Lighting up: %s", id(last_event).c_str());
+                              - script.execute: show_state
+                  - component.update: sleeps_in
+
+  # --- Vacuum ----------------------------------------------------------------
+  # Gate opened: once the servo has finished, tell the vacuum board who opened.
+  # It opens our branch gate now and starts the collector ${vacuum_delay} later.
+  - id: vacuum_on
+    mode: restart
+    then:
+      - if:
+          condition:
+            lambda: return strlen("${vacuum_ip}") > 0;
+          then:
+            - lambda: id(vac_acked) = false;
+            - delay: 1300ms
+            - lambda: id(tries) = 0;
+            - while:
+                condition:
+                  lambda: return id(gate_open) && !id(closing) && id(tries) < 4;
+                then:
+                  - lambda: id(tries) += 1;
+                  - lambda: id(ack_a) = false;
+                  - http_request.post:
+                      url: !lambda return std::string("http://${vacuum_ip}/text/Gate%20Opened/set?value=${name}");
+                      on_response:
+                        then:
+                          - lambda: |-
+                              if (response->status_code == 200) { id(ack_a) = true; id(vac_acked) = true; ESP_LOGI("vac", "vacuum ON confirmed"); }
+                  - if:
+                      condition:
+                        lambda: return id(ack_a);
+                      then:
+                        - lambda: id(tries) = 99;
+                      else:
+                        - lambda: ESP_LOGW("vac", "no receipt for ON (try %d of 4)", id(tries));
+                        - if:
+                            condition:
+                              lambda: return id(tries) < 4;
+                            then:
+                              - delay: 10s
+
+  # Close requested (button or page): turn blue, tell the vacuum
+  # board OFF, wait for its receipt, then ${vacuum_delay}, then close.
+  - id: request_close
+    mode: restart
+    then:
+      - if:
+          condition:
+            lambda: return strlen("${vacuum_ip}") == 0 || !id(gate_open) || !${tool_gate} || !id(vac_used) || !id(vac_acked);
+          then:
+            # The vacuum board never confirmed the open: close now, no blue
+            # (Workbench stuck blue, 2026-12-20). Still tell it once, in
+            # case the open got through and only the receipt was lost.
+            - if:
+                condition:
+                  lambda: return strlen("${vacuum_ip}") > 0 && id(gate_open) && id(vac_used) && !id(vac_acked) && wifi::global_wifi_component->is_connected();
+                then:
+                  - lambda: ESP_LOGW("vac", "open was never confirmed, closing at once");
+                  - http_request.post:
+                      url: !lambda return std::string("http://${vacuum_ip}/text/Gate%20Closed/set?value=${name}");
+            - script.execute: finish_close
+          else:
+            - script.stop: vacuum_on
+            - lambda: |-
+                id(closing) = true;
+                ESP_LOGI("vac", "closing: asking the vacuum board for OFF");
+            - script.execute: show_state
+            - lambda: id(tries) = 0;
+            - while:
+                condition:
+                  lambda: return id(closing) && id(tries) < 4;
+                then:
+                  - lambda: id(tries) += 1;
+                  - lambda: id(ack_b) = false;
+                  - http_request.post:
+                      url: !lambda return std::string("http://${vacuum_ip}/text/Gate%20Closed/set?value=${name}");
+                      on_response:
+                        then:
+                          - lambda: |-
+                              if (response->status_code == 200) { id(ack_b) = true; ESP_LOGI("vac", "vacuum OFF confirmed"); }
+                  - if:
+                      condition:
+                        lambda: return id(ack_b);
+                      then:
+                        - lambda: id(tries) = 99;
+                      else:
+                        - lambda: ESP_LOGW("vac", "no receipt for OFF (try %d of 4), gate stays blue", id(tries));
+                        - if:
+                            condition:
+                              lambda: return id(tries) < 4;
+                            then:
+                              - delay: 10s
+            - if:
+                condition:
+                  lambda: return id(closing) && id(ack_b);
+                then:
+                  - delay: ${vacuum_delay}
+                  - script.execute: finish_close
+            # No receipt after 4 tries: stay blue and open. The next button
+            # press closes regardless.
+
+  - id: finish_close
+    mode: restart
+    then:
+      - script.stop: request_close
+      - lambda: id(closing) = false;
+      - globals.set:
+          id: gate_open
+          value: "false"
+      - script.execute: move_gate

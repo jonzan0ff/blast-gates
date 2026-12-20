@@ -1,0 +1,612 @@
+# =============================================================================
+# COLLECTOR BOARD -- presses your dust collector's own remote for you. Written
+# for an Oneida Supercell remote; any remote with separate ON and OFF buttons
+# should wire up the same way.
+#
+# Hardware: D1 mini + 2-channel 5V relay module + a spare Oneida fob.
+#   D1 mini pin ${pin_on}  -> module IN1 -> relay 1 COM+NO across the fob's ON button
+#   D1 mini pin ${pin_off} -> module IN2 -> relay 2 COM+NO across the fob's OFF button
+#   Module VCC -> D1 mini 5V (relays need 5 V), module GND -> D1 mini G.
+#   Fob keeps its own A23 battery. Relay contacts are plain switches, so the
+#   fob wires go on COM/NO either way round.
+#   Trigger level: relay_inverted below. "true" for a LOW level trigger module
+#   or an H/L jumper set to L; "false" for a
+#   high level trigger module. A brief click at power-up is normal. Wrong
+#   setting = both relays STAY on and the fob LED stays lit, or nothing clicks
+#   when you press Vacuum ON. Flip it, reflash.
+#   (A 2-channel PC817 optocoupler module was tried first and cannot work here:
+#   its two outputs share a terminal, and the fob's buttons share battery +.)
+#
+# Rules. Assumption: one gate open at a time, and a
+# human always closes the gate they opened, because the gate button does both.
+#   A gate opens  -> 5 s -> it calls "Vacuum ON"  here -> press ON  -> reply 200.
+#   A gate closes -> it calls "Vacuum OFF" here -> press OFF -> reply 200 ->
+#                    the gate (blue while it waits) closes 5 s later. No reply:
+#                    the gate stays blue until the human presses again.
+# ON and OFF are separate, stateless buttons on the fob, so a repeated press
+# does nothing, and nothing here needs to remember any state. No gate count, no
+# start cooldown (the human is the throttle; Oneida's caution is about
+# automatic cycling every few minutes).
+#
+#   POST http://<this board>/text/Gate%20Opened/set?value=<gate name>
+#   POST http://<this board>/text/Gate%20Closed/set?value=<gate name>
+# (The plain buttons below still work, for testing and for older firmware.)
+#   POST http://<this board>/button/Vacuum%20ON/press
+#   POST http://<this board>/button/Vacuum%20OFF/press
+#
+# BRANCHES. Two branch gates limit suction to the branch
+# in use. A tool gate opens  -> it calls "Gate Opened" with its name -> its
+#                               branch gate opens, the other branch gate closes
+#                               -> ${vacuum_delay} -> press ON.
+#               A tool gate closes -> it calls "Gate Closed" -> press OFF ->
+#                               ${vacuum_delay} (the tool gate waits the same)
+#                               -> its branch gate closes.
+# Branch gates are moved by their own page's Gate switch, with a receipt; no
+# receipt -> up to 3 more tries, 10 s apart. Adding a tool = add its name to a
+# branch list below and reflash THIS board only.
+#
+# THE HUB FOR SLEEP. Gates no longer talk to each other. A gate
+# sets "Shop Sleeps In" here; this board sets it on every gate in ${gates}.
+# This board never sleeps and has no strip; it only holds and passes on the
+# number. Adding a gate = add its address to ${gates} and reflash THIS board
+# only.
+#   POST http://<this board>/number/Shop%20Sleeps%20In/set?value=N  (from a gate)
+#   GET  http://<this board>/number/Shop%20Sleeps%20In              (a gate after restart)
+# =============================================================================
+
+substitutions:
+  name: vacuum
+  friendly: "Vacuum"
+
+  # D1/D2 (GPIO5/GPIO4) have no boot role, so they only glitch on a power cut,
+  # not on a restart. (Avoid D3/D4: D4 carries the chip's boot
+  # serial chatter and pulsed the ON relay for ~1 s on every restart.)
+  pin_on: D1
+  pin_off: D2
+  relay_inverted: "true"        # low level trigger module -> "true"
+
+  press_ms: "500ms"             # how long the "finger" holds the button
+
+  # Every gate, by address (reserve each in the router). Up to 32. Order only
+  # sets who is asked first when this board restarts.
+  # List only boards that exist: each missing one holds this board up for 1.5 s
+  # per try.
+  gates: '"192.168.1.51", "192.168.1.61"'
+  boot_off_delay: "3s"          # after boot, press OFF to undo the power-up glitch
+
+  # Branches. Tools by firmware name (the gate file's `name:`, not friendly).
+  # No gate on a branch: leave its address blank. No branches at all: leave all
+  # four blank. An address with no working gate behind it delays the collector's
+  # start by about 40 s.
+  # Adding the right branch: branch_right_ip: "192.168.1.62", right_tools:
+  # '"miter-saw", "planer"', and add .62 and the new tools to gates above.
+  branch_left_ip: "192.168.1.61"
+  branch_right_ip: ""
+  left_tools: '"table-saw"'
+  right_tools: ''
+  vacuum_delay: "5s"            # gate opened -> collector ON
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly}
+  # POWER-UP GLITCH, and why the board presses OFF after every boot:
+  # This relay module triggers on LOW. On a power cut the chip's pins are
+  # undefined until it boots (~1 s), so both relays pull in and the remote sends
+  # ON and OFF at once. A 10k pull-up per input would stop it. Here,
+  # instead: a few seconds after every boot, press OFF. OFF is a
+  # separate, stateless button, so an extra press never hurts. Worst case the
+  # collector runs for ~${boot_off_delay} after a power cut, then stops.
+  on_boot:
+    priority: -100
+    then:
+      - delay: ${boot_off_delay}
+      - lambda: |-
+          ESP_LOGI("vac", "boot, pressing OFF to cancel any power-up glitch");
+      - script.execute: press_off
+
+esp8266:
+  board: d1_mini
+
+logger:
+# No Home Assistant here. Without this ESPHome reboots the board every 15 min
+# waiting for one.
+api:
+  reboot_timeout: 0s
+ota:
+  - platform: esphome
+web_server:
+  port: 80
+  ota: false   # no upload box on the page; send updates with ESPHome
+
+# Hub messages to the gates. A gate answers in under 0.1 s; one that is off
+# costs 1.5 s per try.
+http_request:
+  id: http
+  timeout: 1500ms
+  esp8266_disable_ssl_support: true
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "${friendly} Fallback"
+    password: !secret fallback_password
+  # After a restart or a wifi drop: copy the shop's number from the gates.
+  on_connect:
+    - script.execute: sync_from_gates
+captive_portal:
+
+# Restart cause, same as the gates.
+debug:
+  update_interval: 60s
+
+text_sensor:
+  - platform: debug
+    reset_reason:
+      name: "Reset Reason"
+  - platform: template
+    name: "Open Gates"
+    icon: mdi:valve-open
+    update_interval: 5s
+    lambda: |-
+      std::string s = id(open_list).substr(1);
+      if (!s.empty()) s.pop_back();
+      return s.empty() ? std::string("none") : s;
+
+globals:
+  - id: vac_on           # display only; never used to decide anything
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  # The shop's number, as the hub holds it. Boots as a 60 minute countdown until
+  # it has copied the number from a gate. It used to boot as null ("a gate is
+  # open"); after a power cut a gate could copy that and stay lit for good.
+  # A gate that really is open announces null itself.
+  - id: shop_null
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  - id: deadline_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: "3600000"
+  # Delivery to the gates: one receipt bit per gate, round number, gate index.
+  - id: acks
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
+  - id: tell_round
+    type: int
+    restore_value: no
+    initial_value: "0"
+  - id: gi
+    type: int
+    restore_value: no
+    initial_value: "0"
+  # Branch moves: which branch (0 none, 1 left, 2 right), receipt bits
+  # (1 = own branch gate, 2 = the other one), round number.
+  - id: br
+    type: int
+    restore_value: no
+    initial_value: "0"
+  - id: br_acks
+    type: int
+    restore_value: no
+    initial_value: "0"
+  - id: br_round
+    type: int
+    restore_value: no
+    initial_value: "0"
+  # Which tool gates are open, by name: ",miter,planer," (2026-12-20). The
+  # shop's number follows it: any gate listed = null, none = counting down.
+  # Before this the hub kept whichever number arrived last, and a late "a gate
+  # is open" stuck every gate awake (Miter quick open/close, 2026-12-19 16:09).
+  - id: open_list
+    type: std::string
+    restore_value: no
+    initial_value: '","'
+  - id: shop_changed
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  - id: gate_answer      # a gate's number when asked; -2 = no answer
+    type: int
+    restore_value: no
+    initial_value: "-2"
+
+number:
+  # THE SHARED NUMBER, same meaning as on every gate: seconds until the shop
+  # goes dark; -1 = null = a gate is open; 0 = dark. Setting it (by a gate, or
+  # typed here) sets it on every gate.
+  - platform: template
+    name: "Shop Sleeps In"
+    id: sleeps_in
+    icon: mdi:timer-outline
+    mode: box
+    min_value: -1
+    max_value: 86400
+    step: 1
+    unit_of_measurement: "s"
+    update_interval: 10s
+    lambda: |-
+      return (float) (id(shop_null) ? -1 : (int) std::max((int32_t) 0, (int32_t) (id(deadline_ms) - millis()) / 1000));
+    # Typed here, or sent bare (Sleep All Gates on a branch gate). Only open
+    # tool gates hold the shop awake, so -1 here changes nothing, and a
+    # countdown while a tool gate is open is ignored.
+    set_action:
+      - lambda: |-
+          ESP_LOGI("hub", "Shop Sleeps In %d requested", (int) x);
+          id(shop_apply).execute((int) x);
+
+output:
+  - platform: gpio
+    id: finger_on
+    pin:
+      number: ${pin_on}
+      inverted: ${relay_inverted}
+  - platform: gpio
+    id: finger_off
+    pin:
+      number: ${pin_off}
+      inverted: ${relay_inverted}
+
+switch:
+  # Shows what this board believes the collector is doing. Flipping it presses
+  # the fob directly.
+  - platform: template
+    name: "Vacuum"
+    id: vacuum
+    icon: mdi:fan
+    lambda: return id(vac_on);
+    turn_on_action:
+      - script.execute: press_on
+    turn_off_action:
+      - script.execute: press_off
+
+text:
+  # Each tool gate reports its own gate here: "<name>:-1" = open, "<name>:N" =
+  # closed, shop countdown N seconds (2026-12-20).
+  - platform: template
+    name: "Gate State"
+    icon: mdi:valve
+    mode: text
+    optimistic: true
+    set_action:
+      - lambda: |-
+          size_t c = x.find(':');
+          if (c == std::string::npos || c == 0) { ESP_LOGW("hub", "Gate State '%s' not understood", x.c_str()); return; }
+          std::string k = "," + x.substr(0, c) + ",";
+          int v = atoi(x.c_str() + c + 1);
+          size_t i = id(open_list).find(k);
+          if (v < 0 && i == std::string::npos) id(open_list) += x.substr(0, c) + ",";
+          if (v >= 0 && i != std::string::npos) id(open_list).erase(i, k.size() - 1);
+          ESP_LOGI("hub", "%s reports %s", x.substr(0, c).c_str(), v < 0 ? "open" : "closed");
+          id(shop_apply).execute(v);
+  # Called by the tool gates with their name (see BRANCHES at the top).
+  - platform: template
+    name: "Gate Opened"
+    icon: mdi:valve-open
+    mode: text
+    optimistic: true
+    set_action:
+      - script.execute:
+          id: tool_opened
+          who: !lambda return x;
+  - platform: template
+    name: "Gate Closed"
+    icon: mdi:valve-closed
+    mode: text
+    optimistic: true
+    set_action:
+      - script.execute:
+          id: tool_closed
+          who: !lambda return x;
+
+button:
+  # Called by the gates, and usable from this page for testing. The web server
+  # replies 200 as soon as the press is queued; the press itself takes ${press_ms}.
+  - platform: template
+    name: "Vacuum ON"
+    icon: mdi:valve-open
+    on_press:
+      - script.execute: press_on
+  - platform: template
+    name: "Vacuum OFF"
+    icon: mdi:valve-closed
+    on_press:
+      - script.execute: press_off
+
+sensor:
+  - platform: uptime
+    name: "Uptime"
+    update_interval: 30s
+
+script:
+  # A tool gate opened: open its branch gate, close the other, then
+  # ${vacuum_delay} later press ON. Not on a branch: just ON. restart mode, and
+  # a close stops it, so a tool closed within ${vacuum_delay} never starts the
+  # collector.
+  - id: tool_opened
+    parameters:
+      who: string
+    mode: restart
+    then:
+      - script.stop: tool_closed
+      - lambda: |-
+          std::string k = "," + who + ",";
+          if (id(open_list).find(k) == std::string::npos) id(open_list) += who + ",";
+          id(shop_apply).execute(-1);
+      - lambda: |-
+          static const char *const L[] = {${left_tools}};
+          static const char *const R[] = {${right_tools}};
+          id(br) = 0;
+          for (auto t : L) if (who == t) id(br) = 1;
+          for (auto t : R) if (who == t) id(br) = 2;
+          id(br_round) = 0;
+          id(br_acks) = id(br) == 0 ? 3 : 0;
+          // A branch with no gate (blank address) has nothing to wait for.
+          if (id(br) != 0) {
+            const bool no_left = strlen("${branch_left_ip}") == 0, no_right = strlen("${branch_right_ip}") == 0;
+            if (id(br) == 1 ? no_left : no_right) id(br_acks) |= 1;
+            if (id(br) == 1 ? no_right : no_left) id(br_acks) |= 2;
+          }
+          ESP_LOGI("branch", "%s opened (branch: %s)", who.c_str(), id(br) == 1 ? "Branch Left" : id(br) == 2 ? "Branch Right" : "none");
+      - while:
+          condition:
+            lambda: return id(br_round) < 4 && id(br_acks) != 3;
+          then:
+            - lambda: id(br_round) += 1;
+            - wait_until:
+                condition:
+                  and:
+                    - not:
+                        script.is_running: press_on
+                    - not:
+                        script.is_running: press_off
+            - if:
+                condition:
+                  lambda: return !(id(br_acks) & 1) && wifi::global_wifi_component->is_connected();
+                then:
+                  - http_request.post:
+                      url: !lambda |-
+                        return std::string("http://") + (id(br) == 1 ? "${branch_left_ip}" : "${branch_right_ip}") + "/switch/Gate/turn_on";
+                      on_response:
+                        then:
+                          - lambda: if (response->status_code == 200) id(br_acks) |= 1;
+            - if:
+                condition:
+                  lambda: return !(id(br_acks) & 2) && wifi::global_wifi_component->is_connected();
+                then:
+                  - http_request.post:
+                      url: !lambda |-
+                        return std::string("http://") + (id(br) == 1 ? "${branch_right_ip}" : "${branch_left_ip}") + "/switch/Gate/turn_off";
+                      on_response:
+                        then:
+                          - lambda: if (response->status_code == 200) id(br_acks) |= 2;
+            - if:
+                condition:
+                  lambda: return id(br_acks) != 3;
+                then:
+                  - lambda: ESP_LOGW("branch", "No receipt from a branch gate (try %d of 4)", id(br_round));
+                  - if:
+                      condition:
+                        lambda: return id(br_round) < 4;
+                      then:
+                        - delay: 10s
+      - delay: ${vacuum_delay}
+      - script.execute: press_on
+
+  # A tool gate closed: press OFF now; ${vacuum_delay} later, as the tool gate
+  # closes, close its branch gate.
+  - id: tool_closed
+    parameters:
+      who: string
+    mode: restart
+    then:
+      - script.stop: tool_opened
+      - lambda: |-
+          std::string k = "," + who + ",";
+          size_t i = id(open_list).find(k);
+          if (i != std::string::npos) id(open_list).erase(i, k.size() - 1);
+          id(shop_apply).execute(-1);
+      - script.execute: press_off
+      - lambda: |-
+          static const char *const L[] = {${left_tools}};
+          static const char *const R[] = {${right_tools}};
+          id(br) = 0;
+          for (auto t : L) if (who == t) id(br) = 1;
+          for (auto t : R) if (who == t) id(br) = 2;
+          id(br_round) = 0;
+          id(br_acks) = id(br) == 0 ? 3 : 2;   // only our own branch gate
+          if (id(br) == 1 && strlen("${branch_left_ip}") == 0) id(br_acks) = 3;    // no gate there
+          if (id(br) == 2 && strlen("${branch_right_ip}") == 0) id(br_acks) = 3;
+          ESP_LOGI("branch", "%s closed (branch: %s)", who.c_str(), id(br) == 1 ? "Branch Left" : id(br) == 2 ? "Branch Right" : "none");
+      - delay: ${vacuum_delay}
+      - while:
+          condition:
+            lambda: return id(br_round) < 4 && id(br_acks) != 3;
+          then:
+            - lambda: id(br_round) += 1;
+            - wait_until:
+                condition:
+                  and:
+                    - not:
+                        script.is_running: press_on
+                    - not:
+                        script.is_running: press_off
+            - if:
+                condition:
+                  lambda: return !(id(br_acks) & 1) && wifi::global_wifi_component->is_connected();
+                then:
+                  - http_request.post:
+                      url: !lambda |-
+                        return std::string("http://") + (id(br) == 1 ? "${branch_left_ip}" : "${branch_right_ip}") + "/switch/Gate/turn_off";
+                      on_response:
+                        then:
+                          - lambda: if (response->status_code == 200) id(br_acks) |= 1;
+            - if:
+                condition:
+                  lambda: return id(br_acks) != 3;
+                then:
+                  - lambda: ESP_LOGW("branch", "No receipt from a branch gate (try %d of 4)", id(br_round));
+                  - if:
+                      condition:
+                        lambda: return id(br_round) < 4;
+                      then:
+                        - delay: 10s
+
+  # The shop's number from open_list (2026-12-20). A tool gate open -> null.
+  # None open -> the countdown v (v < 0: keep the current countdown, or start
+  # 60 min if the shop still held null). Tells every gate only when the number
+  # really changes, so repeated reports cost nothing.
+  - id: shop_apply
+    parameters:
+      v: int
+    mode: queued
+    then:
+      - lambda: |-
+          int cur = id(shop_null) ? -1 : (int) std::max((int32_t) 0, (int32_t) (id(deadline_ms) - millis()) / 1000);
+          int want = id(open_list).size() > 1 ? -1 : v >= 0 ? v : cur >= 0 ? cur : 3600;
+          bool change = (want < 0) != (cur < 0) || (want == 0 && cur != 0) || abs(want - cur) > 30;
+          id(shop_changed) = change;
+          if (change) {
+            id(shop_null) = want < 0;
+            if (want >= 0) id(deadline_ms) = millis() + (uint32_t) want * 1000UL;
+            ESP_LOGI("hub", "Shop Sleeps In = %d, telling every gate", want);
+          }
+      - component.update: sleeps_in
+      - if:
+          condition:
+            lambda: return id(shop_changed);
+          then:
+            - script.execute: tell_gates
+
+  # Set every gate's page to the hub's number, with receipts. No receipt from a
+  # gate: up to 3 more tries for that gate, 10 s apart. restart mode: a newer
+  # number replaces an older delivery, so a stale number never arrives late.
+  - id: tell_gates
+    mode: restart
+    then:
+      - lambda: |-
+          id(acks) = 0;
+          id(tell_round) = 0;
+      - while:
+          condition:
+            lambda: |-
+              static const char *const G[] = {${gates}};
+              const uint32_t all = (1UL << (sizeof(G) / sizeof(G[0]))) - 1;
+              return id(tell_round) < 4 && id(acks) != all;
+          then:
+            - lambda: |-
+                id(tell_round) += 1;
+                id(gi) = 0;
+            - while:
+                condition:
+                  lambda: |-
+                    static const char *const G[] = {${gates}};
+                    return id(gi) < (int) (sizeof(G) / sizeof(G[0]));
+                then:
+                  # A call to a gate that is off blocks this board for 1.5 s.
+                  # Never during a fob press, or the press would run long.
+                  - wait_until:
+                      condition:
+                        and:
+                          - not:
+                              script.is_running: press_on
+                          - not:
+                              script.is_running: press_off
+                  - if:
+                      condition:
+                        lambda: return !(id(acks) & (1UL << id(gi))) && wifi::global_wifi_component->is_connected();
+                      then:
+                        - http_request.post:
+                            url: !lambda |-
+                              static const char *const G[] = {${gates}};
+                              return std::string("http://") + G[id(gi)] + "/number/Shop%20Sleeps%20In/set?value=" + to_string(id(shop_null) ? -1 : (int) std::max((int32_t) 0, (int32_t) (id(deadline_ms) - millis()) / 1000));
+                            on_response:
+                              then:
+                                - lambda: |-
+                                    if (response->status_code == 200) id(acks) |= (1UL << id(gi));
+                  - lambda: id(gi) += 1;
+            - if:
+                condition:
+                  lambda: |-
+                    static const char *const G[] = {${gates}};
+                    return id(acks) != (1UL << (sizeof(G) / sizeof(G[0]))) - 1;
+                then:
+                  - lambda: |-
+                      static const char *const G[] = {${gates}};
+                      std::string missing;
+                      for (int i = 0; i < (int) (sizeof(G) / sizeof(G[0])); i++)
+                        if (!(id(acks) & (1UL << i))) { missing += G[i]; missing += " "; }
+                      ESP_LOGW("hub", "No receipt (try %d of 4): %s", id(tell_round), missing.c_str());
+                  - if:
+                      condition:
+                        lambda: return id(tell_round) < 4;
+                      then:
+                        - delay: 10s
+
+  # Back on the network after a restart or a wifi drop: ask the gates in order
+  # and copy the first answer. Tells nobody. No answer at all: keeps its
+  # own countdown until the next gate move.
+  - id: sync_from_gates
+    mode: restart
+    then:
+      - delay: 5s
+      - lambda: |-
+          id(gate_answer) = -2;
+          id(gi) = 0;
+      - while:
+          condition:
+            lambda: |-
+              static const char *const G[] = {${gates}};
+              return id(gate_answer) == -2 && id(gi) < (int) (sizeof(G) / sizeof(G[0]));
+          then:
+            - http_request.get:
+                url: !lambda |-
+                  static const char *const G[] = {${gates}};
+                  return std::string("http://") + G[id(gi)] + "/number/Shop%20Sleeps%20In";
+                capture_response: true
+                on_response:
+                  then:
+                    - lambda: |-
+                        size_t k = body.find("\"value\":");
+                        if (response->status_code != 200 || k == std::string::npos) return;
+                        const char *c = body.c_str() + k + 8;
+                        if (*c == '"') c++;   // number pages quote it: "value":"3506"
+                        if (!(*c == '-' || (*c >= '0' && *c <= '9'))) return;
+                        int a = (int) atof(c);
+                        if (a >= 0) id(gate_answer) = a;   // a gate's null is old news: open gates report within a minute
+            - lambda: id(gi) += 1;
+      - if:
+          condition:
+            lambda: return id(gate_answer) > -2;
+          then:
+            - lambda: |-
+                int v = id(gate_answer);
+                id(shop_null) = v < 0;
+                if (v >= 0) id(deadline_ms) = millis() + (uint32_t) v * 1000UL;
+                ESP_LOGI("hub", "Copied the shop's number from a gate: %d", v);
+            - component.update: sleeps_in
+          else:
+            - lambda: ESP_LOGW("hub", "No gate answered; keeping my own countdown until the next gate move");
+
+  - id: press_on
+    mode: restart
+    then:
+      - output.turn_on: finger_on
+      - delay: ${press_ms}
+      - output.turn_off: finger_on
+      - lambda: |-
+          id(vac_on) = true;
+          ESP_LOGI("vac", "pressed ON");
+
+  - id: press_off
+    mode: restart
+    then:
+      - output.turn_on: finger_off
+      - delay: ${press_ms}
+      - output.turn_off: finger_off
+      - lambda: |-
+          id(vac_on) = false;
+          ESP_LOGI("vac", "pressed OFF");
